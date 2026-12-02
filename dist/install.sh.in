@@ -1,0 +1,90 @@
+#!/bin/sh
+set -eu
+
+VERSION=@VERSION@
+SHA256=@SHA256@
+URL=https://fiordlandlinux.org/kea/kea-$VERSION-x86_64.tar.gz
+
+say() { printf '\033[1mkea:\033[0m %s\n' "$*"; }
+die() { printf '\033[1;31mkea:\033[0m %s\n' "$*" >&2; exit 1; }
+
+if [ "$(id -u)" -eq 0 ]; then
+	SUDO=
+elif command -v sudo >/dev/null 2>&1; then
+	SUDO=sudo
+elif command -v doas >/dev/null 2>&1; then
+	SUDO=doas
+else
+	die "run this as root, or install sudo or doas"
+fi
+
+arch_based() {
+	[ -f /etc/arch-release ] && return 0
+	[ -r /etc/os-release ] || return 1
+	. /etc/os-release
+	case " ${ID:-} ${ID_LIKE:-} " in
+		*" arch "*|*" archlinux "*) return 0 ;;
+	esac
+	return 1
+}
+
+uninstall() {
+	say "removing kea"
+	$SUDO rm -f /usr/bin/kea /etc/makepkg.conf.d/kea.conf /usr/lib/kea/kea-confirm /usr/share/polkit-1/actions/org.fiordland.kea.policy
+	$SUDO rmdir /usr/lib/kea 2>/dev/null || true
+	if [ -f /etc/makepkg.conf ] && grep -q '^# kea begin$' /etc/makepkg.conf; then
+		$SUDO sed -i '/^# kea begin$/,/^# kea end$/d' /etc/makepkg.conf
+	fi
+	say "done, kea is gone"
+	exit 0
+}
+
+[ "${1:-}" = "--uninstall" ] && uninstall
+
+command -v pacman >/dev/null 2>&1 && arch_based || die "kea is for Arch Linux and Arch-based distros (CachyOS, EndeavourOS, Manjaro, Garuda, Artix...)"
+[ "$(uname -m)" = x86_64 ] || die "kea only has an x86_64 build for now"
+
+if pacman -Qq kea >/dev/null 2>&1; then
+	say "kea is already installed from your package manager, update it with pacman instead"
+	exit 0
+fi
+
+if ! $SUDO sh -c 'touch /usr/bin/.kea-test && rm -f /usr/bin/.kea-test' 2>/dev/null; then
+	die "/usr is read-only here (SteamOS?), kea can't be installed"
+fi
+
+command -v curl >/dev/null 2>&1 || die "curl is needed"
+command -v sha256sum >/dev/null 2>&1 || die "sha256sum is needed"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT INT TERM
+
+say "downloading kea $VERSION"
+curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp/kea.tar.gz" "$URL" || die "download failed"
+echo "$SHA256  $tmp/kea.tar.gz" | sha256sum -c --quiet - || die "the download doesn't match its checksum, not installing"
+tar -xzf "$tmp/kea.tar.gz" -C "$tmp" || die "couldn't unpack"
+bin="$tmp/kea/kea"
+if ! "$bin" --version >/dev/null 2>&1; then
+	bin="$tmp/kea/kea-static"
+	"$bin" --version >/dev/null 2>&1 || die "the downloaded kea doesn't run here"
+fi
+
+$SUDO install -Dm755 "$bin" /usr/bin/kea
+$SUDO install -Dm755 "$tmp/kea/kea-confirm" /usr/lib/kea/kea-confirm
+if [ -d /usr/share/polkit-1 ]; then
+	$SUDO install -Dm644 "$tmp/kea/org.fiordland.kea.policy" /usr/share/polkit-1/actions/org.fiordland.kea.policy
+fi
+
+if grep -qs 'makepkg.conf.d' /usr/bin/makepkg /usr/share/makepkg/util/config.sh 2>/dev/null || [ -d /etc/makepkg.conf.d ]; then
+	$SUDO install -Dm644 "$tmp/kea/makepkg.conf" /etc/makepkg.conf.d/kea.conf
+	where=/etc/makepkg.conf.d/kea.conf
+else
+	if ! grep -q '^# kea begin$' /etc/makepkg.conf; then
+		{ echo '# kea begin'; cat "$tmp/kea/makepkg.conf"; echo '# kea end'; } | $SUDO tee -a /etc/makepkg.conf >/dev/null
+	fi
+	where=/etc/makepkg.conf
+fi
+
+say "installed kea $VERSION, hooked into makepkg via $where"
+say "it now checks AUR packages when paru, yay or makepkg build them"
+say "remove it any time with: curl -fsSL https://fiordlandlinux.org/kea/install.sh | sh -s -- --uninstall"
