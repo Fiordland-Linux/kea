@@ -380,13 +380,17 @@ mod tests {
         let Ok(root) = std::env::var("KEA_SAMPLES") else {
             return;
         };
-        let mut dirs: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.path()).collect();
+        let mut dirs: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
         dirs.sort();
         for d in dirs {
             let name = d.file_name().unwrap().to_string_lossy().into_owned();
             let m = established(&name);
             let t = trust::assess(Some(&m), "", 400 * 86400);
-            let mut row = format!("{name}");
+            let mut row = name.to_string();
             for unhide in [false, true] {
                 let s = scan_dir_with(&d, &name, unhide);
                 let v = judge(&s.findings, &t, &s.iocs, false);
@@ -418,8 +422,20 @@ mod bench {
             std::fs::create_dir_all(&d).unwrap();
             let t = std::time::Instant::now();
             let r = crate::sources::check(&corpus.join(name), name, "x86_64", &d);
-            let size: u64 = std::fs::read_dir(&d).unwrap().flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum();
-            println!("{name}: {:.2}s {} MiB files={} partial={} iocs={:?}", t.elapsed().as_secs_f64(), size >> 20, r.files, r.partial, r.iocs);
+            let size: u64 = std::fs::read_dir(&d)
+                .unwrap()
+                .flatten()
+                .filter_map(|e| e.metadata().ok())
+                .map(|m| m.len())
+                .sum();
+            println!(
+                "{name}: {:.2}s {} MiB files={} partial={} iocs={:?}",
+                t.elapsed().as_secs_f64(),
+                size >> 20,
+                r.files,
+                r.partial,
+                r.iocs
+            );
             for f in &r.findings {
                 println!("   {:?} {} {} {}", f.sev, f.rule, f.file, f.why);
             }

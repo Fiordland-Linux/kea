@@ -31,7 +31,10 @@ fn agent() -> &'static ureq::Agent {
 }
 
 fn budget() -> Duration {
-    let secs = std::env::var("KEA_DEEP_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(8);
+    let secs = std::env::var("KEA_DEEP_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(8);
     Duration::from_secs(secs.clamp(1, 600))
 }
 
@@ -47,7 +50,10 @@ fn say(msg: &str) {
 
 fn download(src: &Source, dest: &Path) -> io::Result<()> {
     let part = dest.with_file_name(format!(".{}.kea-part", src.file));
-    let resp = agent().get(&src.url).call().map_err(|e| io::Error::other(e.to_string()))?;
+    let resp = agent()
+        .get(&src.url)
+        .call()
+        .map_err(|e| io::Error::other(e.to_string()))?;
     let total: Option<u64> = resp.header("Content-Length").and_then(|v| v.parse().ok());
     let mut r = resp.into_reader();
     let res = (|| {
@@ -65,8 +71,19 @@ fn download(src: &Source, dest: &Path) -> io::Result<()> {
             got += k as u64;
             if show && last.elapsed() > Duration::from_millis(250) {
                 last = Instant::now();
-                let pct = total.filter(|t| *t > 0).map(|t| format!(" {}%", got * 100 / t)).unwrap_or_default();
-                eprint!("\r{} {}", ui::bold("kea:"), ui::dim(&format!("downloading {} {} MiB{pct}   ", ui::clean(&src.file), got >> 20)));
+                let pct = total
+                    .filter(|t| *t > 0)
+                    .map(|t| format!(" {}%", got * 100 / t))
+                    .unwrap_or_default();
+                eprint!(
+                    "\r{} {}",
+                    ui::bold("kea:"),
+                    ui::dim(&format!(
+                        "downloading {} {} MiB{pct}   ",
+                        ui::clean(&src.file),
+                        got >> 20
+                    ))
+                );
             }
         }
         if show {
@@ -118,7 +135,10 @@ pub fn check(dir: &Path, name: &str, carch: &str, srcdest: &Path) -> Deep {
         let path = srcdest.join(&src.file);
         if fs::symlink_metadata(&path).is_err() {
             if let Err(e) = download(src, &path) {
-                say(&format!("couldn't download {} to look inside ({e}), makepkg will try", ui::clean(&src.file)));
+                say(&format!(
+                    "couldn't download {} to look inside ({e}), makepkg will try",
+                    ui::clean(&src.file)
+                ));
                 continue;
             }
             if let Some(want) = &src.sha256 {
@@ -126,7 +146,10 @@ pub fn check(dir: &Path, name: &str, carch: &str, srcdest: &Path) -> Deep {
                     Ok(got) if &got == want => {}
                     _ => {
                         let _ = fs::remove_file(&path);
-                        say(&format!("{} doesn't match its checksum, leaving it to makepkg", ui::clean(&src.file)));
+                        say(&format!(
+                            "{} doesn't match its checksum, leaving it to makepkg",
+                            ui::clean(&src.file)
+                        ));
                         continue;
                     }
                 }

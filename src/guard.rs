@@ -289,8 +289,14 @@ pub fn makepkg_hook(dir: &Path) -> Result<()> {
     let meta = info.get(&name).map(meta_of);
     let mut report = assess(dir, &name, meta.as_ref(), now());
     if report.verdict != Verdict::Block && crate::config::deep() {
-        let carch = std::env::var("KEA_CARCH").ok().filter(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).unwrap_or_else(|| std::env::consts::ARCH.to_string());
-        let srcdest = std::env::var_os("KEA_SRCDEST").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| dir.to_path_buf());
+        let carch = std::env::var("KEA_CARCH")
+            .ok()
+            .filter(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+            .unwrap_or_else(|| std::env::consts::ARCH.to_string());
+        let srcdest = std::env::var_os("KEA_SRCDEST")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir.to_path_buf());
         if srcdest.is_dir() {
             let d = crate::sources::check(dir, &name, &carch, &srcdest);
             report.findings.extend(d.findings);
@@ -299,7 +305,12 @@ pub fn makepkg_hook(dir: &Path) -> Result<()> {
                     report.iocs.push(i);
                 }
             }
-            report.verdict = crate::judge(&report.findings, &report.trust, &report.iocs, report.bad_name);
+            report.verdict = crate::judge(
+                &report.findings,
+                &report.trust,
+                &report.iocs,
+                report.bad_name,
+            );
         }
     }
     decide(

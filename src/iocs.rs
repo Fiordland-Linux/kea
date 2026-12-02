@@ -61,7 +61,13 @@ pub fn parse_feed(json: &str) -> Feed {
     let strs = |k: &str| -> Vec<&'static str> {
         v.get(k)
             .and_then(|x| x.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str()).filter(|s| s.len() >= 3 && s.len() <= 200).map(|s| leak(&s.to_ascii_lowercase())).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|s| s.len() >= 3 && s.len() <= 200)
+                    .map(|s| leak(&s.to_ascii_lowercase()))
+                    .collect()
+            })
             .unwrap_or_default()
     };
     let pairs = |k: &str, min: usize| -> Vec<(&'static str, &'static str)> {
@@ -70,7 +76,9 @@ pub fn parse_feed(json: &str) -> Feed {
             .map(|a| {
                 a.iter()
                     .filter_map(|x| Some((x.get(0)?.as_str()?, x.get(1)?.as_str()?)))
-                    .filter(|(n, w)| n.len() >= min && n.len() <= 200 && !w.is_empty() && w.len() <= 200)
+                    .filter(|(n, w)| {
+                        n.len() >= min && n.len() <= 200 && !w.is_empty() && w.len() <= 200
+                    })
                     .map(|(n, w)| (leak(&n.to_ascii_lowercase()), leak(w)))
                     .collect()
             })
@@ -79,7 +87,10 @@ pub fn parse_feed(json: &str) -> Feed {
     f.names = strs("names");
     f.users = strs("users");
     f.text = pairs("text", 8);
-    f.sha256 = pairs("sha256", 64).into_iter().filter(|(h, _)| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+    f.sha256 = pairs("sha256", 64)
+        .into_iter()
+        .filter(|(h, _)| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect();
     f
 }
 
@@ -93,12 +104,22 @@ fn feed() -> &'static Feed {
 
 pub fn all_text() -> &'static [(&'static str, &'static str)] {
     static ALL: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
-    ALL.get_or_init(|| BAD_TEXT.iter().copied().chain(feed().text.iter().copied()).collect())
+    ALL.get_or_init(|| {
+        BAD_TEXT
+            .iter()
+            .copied()
+            .chain(feed().text.iter().copied())
+            .collect()
+    })
 }
 
 pub fn bad_hash(sum: &str) -> Option<&'static str> {
     let sum = sum.to_ascii_lowercase();
-    BAD_SHA256.iter().chain(feed().sha256.iter()).find(|(h, _)| *h == sum).map(|(_, w)| *w)
+    BAD_SHA256
+        .iter()
+        .chain(feed().sha256.iter())
+        .find(|(h, _)| *h == sum)
+        .map(|(_, w)| *w)
 }
 
 pub fn bad_name(name: &str) -> bool {
@@ -106,7 +127,10 @@ pub fn bad_name(name: &str) -> bool {
 }
 
 pub fn bad_user(user: &str) -> bool {
-    BAD_USERS.iter().chain(feed().users.iter()).any(|u| u.eq_ignore_ascii_case(user))
+    BAD_USERS
+        .iter()
+        .chain(feed().users.iter())
+        .any(|u| u.eq_ignore_ascii_case(user))
 }
 
 pub fn bad_text(text: &str) -> Vec<&'static str> {
@@ -136,7 +160,9 @@ mod tests {
 
     #[test]
     fn feed_parses_and_filters() {
-        let f = parse_feed(r#"{"names":["evil-bin","x"],"users":["badguy"],"text":[["evil.example/payload","talks to a known bad server"],["ab","too short"]],"sha256":[["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","known bad file"],["nothex","x"]]}"#);
+        let f = parse_feed(
+            r#"{"names":["evil-bin","x"],"users":["badguy"],"text":[["evil.example/payload","talks to a known bad server"],["ab","too short"]],"sha256":[["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","known bad file"],["nothex","x"]]}"#,
+        );
         assert_eq!(f.names, vec!["evil-bin"]);
         assert_eq!(f.users, vec!["badguy"]);
         assert_eq!(f.text.len(), 1);

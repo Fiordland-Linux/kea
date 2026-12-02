@@ -33,7 +33,7 @@ fn system_text(p: &Path) -> Option<String> {
 }
 
 fn enabled_at(p: &Path) -> bool {
-    system_text(p).map_or(true, |t| enabled_from(&t))
+    system_text(p).is_none_or(|t| enabled_from(&t))
 }
 
 pub fn enabled() -> bool {
@@ -41,7 +41,8 @@ pub fn enabled() -> bool {
 }
 
 pub fn deep() -> bool {
-    std::env::var("KEA_DEEP").map_or(true, |v| v != "0") && system_text(Path::new(SYSTEM)).map_or(true, |t| deep_from(&t))
+    std::env::var("KEA_DEEP").map_or(true, |v| v != "0")
+        && system_text(Path::new(SYSTEM)).is_none_or(|t| deep_from(&t))
 }
 
 #[cfg(test)]
