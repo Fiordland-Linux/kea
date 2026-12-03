@@ -260,6 +260,233 @@ fn srcinfo_name(dir: &Path) -> Option<String> {
     })
 }
 
+fn carch() -> String {
+    std::env::var("KEA_CARCH")
+        .ok()
+        .filter(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .unwrap_or_else(|| std::env::consts::ARCH.to_string())
+}
+
+fn deep_into(report: &mut Report, dir: &Path, name: &str, srcdest: &Path) {
+    if report.verdict == Verdict::Block || !crate::config::deep() || !srcdest.is_dir() {
+        return;
+    }
+    let d = crate::sources::check(dir, name, &carch(), srcdest);
+    report.findings.extend(d.findings);
+    for i in d.iocs {
+        if !report.iocs.contains(&i) {
+            report.iocs.push(i);
+        }
+    }
+    report.verdict = crate::judge(
+        &report.findings,
+        &report.trust,
+        &report.iocs,
+        report.bad_name,
+    );
+}
+
+const BUILD_DIRS: &[&str] = &[
+    ".cache/Shelly",
+    ".cache/paru/clone",
+    ".cache/yay",
+    ".cache/pikaur/aur_repos",
+    ".cache/trizen",
+    ".cache/aurutils/sync",
+    ".cache/kea/builds",
+];
+
+fn origin_base(dir: &Path) -> Option<String> {
+    let o = sys::output(
+        "git",
+        [
+            "-C",
+            &dir.to_string_lossy(),
+            "config",
+            "--get",
+            "remote.origin.url",
+        ],
+    )?;
+    aur_base(&o)
+}
+
+fn local_build(base: &str) -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    BUILD_DIRS
+        .iter()
+        .map(|d| home.join(d).join(base))
+        .find(|d| d.join(".git").is_dir() && origin_base(d).as_deref() == Some(base))
+}
+
+pub fn alpm_check(names: &[String]) -> Result<()> {
+    if names.is_empty() || !crate::config::enabled() || sys::euid() == 0 {
+        return Ok(());
+    }
+    let info = aur::info_many(names).unwrap_or_default();
+    let mut seen: Vec<String> = Vec::new();
+    let mut checked: Vec<Checked> = Vec::new();
+    for n in names.iter().filter(|n| aur::valid_name(n)) {
+        let pkg = info.get(n);
+        let base = pkg
+            .and_then(|p| p.package_base.clone())
+            .unwrap_or_else(|| n.clone());
+        if seen.contains(&base) || !aur::valid_name(&base) {
+            continue;
+        }
+        seen.push(base.clone());
+        let local = local_build(&base);
+        if pkg.is_none() && local.is_none() {
+            continue;
+        }
+        let (dir, head) = match &local {
+            Some(d) => (d.clone(), clean_head(d)),
+            None => {
+                let d = fsx::private_dir(&fsx::cache_sub("builds")?.join(&base))?;
+                if let Err(e) = aur::fetch(&base, &d) {
+                    bail!("kea couldn't download the build files for {n} to check them ({e})");
+                }
+                let h = clean_head(&d);
+                (d, h)
+            }
+        };
+        if head.as_deref().is_some_and(|h| cleared(&base, h)) {
+            continue;
+        }
+        let meta = pkg.map(meta_of);
+        let mut report = assess(&dir, n, meta.as_ref(), now());
+        deep_into(&mut report, &dir, n, &dir);
+        checked.push(Checked { report, base, head });
+    }
+    decide(checked, "nothing was installed", true)
+}
+
+fn sync_names() -> Option<std::collections::HashSet<String>> {
+    let out = sys::output("pacman", ["-Slq"])?;
+    Some(out.lines().map(|l| l.trim().to_string()).collect())
+}
+
+fn uid_name(uid: u32) -> Option<String> {
+    let name = sys::output("id", ["-nu", &uid.to_string()])?
+        .trim()
+        .to_string();
+    (!name.is_empty() && aur::valid_name(&name)).then_some(name)
+}
+
+fn env_uid(key: &str) -> Option<u32> {
+    std::env::var(key)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|u| *u != 0)
+}
+
+fn seat_uid() -> Option<u32> {
+    let out = sys::output("loginctl", ["list-sessions", "--no-legend"])?;
+    let mut uids: Vec<u32> = out
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.get(3).is_some_and(|s| s.starts_with("seat"))).then(|| f.get(1)?.parse().ok())?
+        })
+        .filter(|u| *u != 0)
+        .collect();
+    uids.dedup();
+    (uids.len() == 1).then(|| uids[0])
+}
+
+pub fn installing_uid() -> Option<u32> {
+    env_uid("SUDO_UID")
+        .or_else(|| env_uid("PKEXEC_UID"))
+        .or_else(|| {
+            let u = std::env::var("DOAS_USER").ok()?;
+            sys::output("id", ["-u", u.trim()])?
+                .trim()
+                .parse()
+                .ok()
+                .filter(|u| *u != 0)
+        })
+        .or_else(seat_uid)
+}
+
+const PASS_ENV: &[&str] = &["KEA_DEEP", "KEA_DEEP_SECS", "KEA_CARCH", "LANG", "NO_COLOR"];
+
+pub fn alpm_hook(targets: &[String]) -> Result<()> {
+    if !crate::config::enabled() {
+        return Ok(());
+    }
+    if sys::euid() != 0 {
+        return alpm_check(targets);
+    }
+    let Some(sync) = sync_names() else {
+        return Ok(());
+    };
+    let foreign: Vec<String> = targets
+        .iter()
+        .filter(|t| aur::valid_name(t) && !sync.contains(*t))
+        .cloned()
+        .collect();
+    if foreign.is_empty() {
+        return Ok(());
+    }
+    let Some((uid, user)) = installing_uid().and_then(|u| Some((u, uid_name(u)?))) else {
+        eprintln!(
+            "{} {}",
+            ui::bold("kea:"),
+            ui::dim("couldn't tell who is installing, so the AUR packages here weren't checked")
+        );
+        return Ok(());
+    };
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok();
+    let mut cmd = if let Some(t) = tty {
+        let mut c = sys::command("runuser");
+        c.args(["-u", &user, "--", "/usr/bin/env", "-i"]);
+        c.arg(format!("HOME={}", home_of(&user)?));
+        c.args([format!("USER={user}"), format!("LOGNAME={user}")]);
+        c.arg("PATH=/usr/local/bin:/usr/bin");
+        c.arg(format!("XDG_RUNTIME_DIR=/run/user/{uid}"));
+        for k in PASS_ENV {
+            if let Ok(v) = std::env::var(k) {
+                c.arg(format!("{k}={v}"));
+            }
+        }
+        c.arg("/usr/bin/kea");
+        c.stdin(t);
+        c
+    } else {
+        let mut c = sys::command("systemd-run");
+        c.args(["--quiet", "--user", "--wait", "--pipe", "--collect"]);
+        c.arg(format!("--machine={user}@.host"));
+        for k in PASS_ENV {
+            if let Ok(v) = std::env::var(k) {
+                c.arg(format!("--setenv={k}={v}"));
+            }
+        }
+        c.arg("/usr/bin/kea");
+        c.stdin(std::process::Stdio::null());
+        c
+    };
+    cmd.arg("--alpm-check").arg("--").args(&foreign);
+    let ok = cmd.status().is_ok_and(|s| s.success());
+    if !ok {
+        bail!("kea: nothing was installed");
+    }
+    Ok(())
+}
+
+fn home_of(user: &str) -> Result<String> {
+    let line = sys::output("getent", ["passwd", user]).unwrap_or_default();
+    let home = line.trim().split(':').nth(5).unwrap_or("").to_string();
+    if home.is_empty() || !home.starts_with('/') {
+        bail!("kea couldn't find the home folder of {user}");
+    }
+    Ok(home)
+}
+
 pub fn makepkg_hook(dir: &Path) -> Result<()> {
     if !crate::config::enabled() || sys::euid() == 0 {
         return Ok(());
@@ -288,31 +515,11 @@ pub fn makepkg_hook(dir: &Path) -> Result<()> {
     let info = aur::info_many(std::slice::from_ref(&name)).unwrap_or_default();
     let meta = info.get(&name).map(meta_of);
     let mut report = assess(dir, &name, meta.as_ref(), now());
-    if report.verdict != Verdict::Block && crate::config::deep() {
-        let carch = std::env::var("KEA_CARCH")
-            .ok()
-            .filter(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-            .unwrap_or_else(|| std::env::consts::ARCH.to_string());
-        let srcdest = std::env::var_os("KEA_SRCDEST")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| dir.to_path_buf());
-        if srcdest.is_dir() {
-            let d = crate::sources::check(dir, &name, &carch, &srcdest);
-            report.findings.extend(d.findings);
-            for i in d.iocs {
-                if !report.iocs.contains(&i) {
-                    report.iocs.push(i);
-                }
-            }
-            report.verdict = crate::judge(
-                &report.findings,
-                &report.trust,
-                &report.iocs,
-                report.bad_name,
-            );
-        }
-    }
+    let srcdest = std::env::var_os("KEA_SRCDEST")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.to_path_buf());
+    deep_into(&mut report, dir, &name, &srcdest);
     decide(
         vec![Checked { report, base, head }],
         "the build was stopped",
@@ -328,7 +535,8 @@ pub fn scan_cmd(names: &[String], dir: Option<&Path>, all: bool) -> Result<()> {
             .cloned()
             .or_else(|| d.file_name().map(|f| f.to_string_lossy().into_owned()))
             .unwrap_or_default();
-        let r = assess(d, &name, None, now());
+        let mut r = assess(d, &name, None, now());
+        deep_into(&mut r, d, &name, d);
         print!("{}", render(&r, all));
         worst = r.verdict;
     } else {

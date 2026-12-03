@@ -1,0 +1,12 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = *
+
+[Action]
+Description = Checking AUR packages with kea...
+When = PreTransaction
+Exec = /usr/bin/kea --alpm-hook
+AbortOnFail
+NeedsTargets

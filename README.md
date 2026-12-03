@@ -17,7 +17,7 @@ kea some-package
 kea --dir ./my-pkgbuild --all
 ```
 
-Once installed, kea runs whenever you build AUR packages with paru, yay or plain `makepkg`, through a small makepkg hook in `/etc/makepkg.conf.d/kea.conf`. [tawaki](https://github.com/Fiordland-Linux/tawaki), Fiordland's package manager, also uses it to check a whole dependency tree up front. It only looks at folders cloned from `aur.archlinux.org`, so your own PKGBUILDs are left alone.
+Once installed, kea runs whenever you build AUR packages with paru, yay or plain `makepkg`, through a small makepkg hook in `/etc/makepkg.conf.d/kea.conf`. Apps that build without makepkg, like Shelly, are covered by a pacman hook (`/usr/share/libalpm/hooks/00-kea.hook`) that checks AUR packages right before they're installed, using the build folder the app left behind. [tawaki](https://github.com/Fiordland-Linux/tawaki), Fiordland's package manager, also uses it to check a whole dependency tree up front. It only looks at folders cloned from `aur.archlinux.org`, so your own PKGBUILDs are left alone.
 
 kea is on for everyone. To turn it off for the whole system, an admin can put this in `/etc/kea/config.toml` (it has to be owned by root and not writable by anyone else, so a user setting or a package can't switch it off for you):
 
@@ -37,7 +37,7 @@ On Fiordland Linux kea comes with the system. On Arch Linux or any Arch-based di
 curl -fsSL https://fiordlandlinux.org/kea/install.sh | sh
 ```
 
-It installs one static program (no dependencies) and the makepkg hook, and checks the download against its SHA-256 before installing. Remove it again with:
+It installs one static program (no dependencies), the makepkg hook and the pacman hook, and checks the download against its SHA-256 before installing. Remove it again with:
 
 ```sh
 curl -fsSL https://fiordlandlinux.org/kea/install.sh | sh -s -- --uninstall
@@ -52,6 +52,7 @@ cargo build --release
 sudo install -Dm755 target/release/kea /usr/bin/kea
 sudo install -Dm644 dist/makepkg.conf /etc/makepkg.conf.d/kea.conf
 sudo install -Dm755 dist/kea-confirm /usr/lib/kea/kea-confirm
+sudo install -Dm644 dist/kea.hook /usr/share/libalpm/hooks/00-kea.hook
 sudo install -Dm644 dist/org.fiordland.kea.policy /usr/share/polkit-1/actions/org.fiordland.kea.policy
 ```
 

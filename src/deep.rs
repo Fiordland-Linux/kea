@@ -208,6 +208,33 @@ impl Hits {
     }
 }
 
+const LIST_SPAN: usize = 4096;
+const LIST_ITEMS: usize = 20;
+
+fn list_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b',' | b' ' | b'~')
+}
+
+fn in_name_list(data: &[u8], start: usize, end: usize) -> bool {
+    if data[start..end].contains(&b'/') {
+        return false;
+    }
+    let lo_limit = start.saturating_sub(LIST_SPAN);
+    let mut lo = start;
+    while lo > lo_limit && list_byte(data[lo - 1]) {
+        lo -= 1;
+    }
+    let hi_limit = (end + LIST_SPAN).min(data.len());
+    let mut hi = end;
+    while hi < hi_limit && list_byte(data[hi]) {
+        hi += 1;
+    }
+    let run = &data[lo..hi];
+    let at = |i: usize| i == 0 || run[i - 1] == b',';
+    let near = |i: usize| i == run.len() || run[i] == b',';
+    at(start - lo) && near(end - lo) && run.iter().filter(|b| **b == b',').count() + 1 >= LIST_ITEMS
+}
+
 fn hits_in(data: &[u8]) -> Hits {
     let m = matcher();
     let mut h = Hits::default();
@@ -217,7 +244,9 @@ fn hits_in(data: &[u8]) -> Hits {
                 h.iocs.insert(i);
             }
             Sig::Group(g) => {
-                h.groups.insert(g);
+                if !in_name_list(data, found.start(), found.end()) {
+                    h.groups.insert(g);
+                }
             }
             Sig::Miner => h.miner = true,
             Sig::Upx => h.upx = true,
@@ -1083,6 +1112,18 @@ mod tests {
         );
         assert_eq!(mode_for("x", &v), Mode::Prebuilt);
         assert_eq!(mode_for("x", &v[..1]), Mode::Source);
+    }
+
+    #[test]
+    fn deny_lists_are_not_stealing() {
+        let list = b"x=\".netrc,_netrc,.git-credentials,.npmrc,.pypirc,.pgpass,.my.cnf,.vault-token,.htpasswd,wallet.dat,rclone.conf,.histfile,.terraformrc,.s3cfg,.boto,kaggle.json,cookies,login data,logins.json,web data,key4.db,cert9.db,id_rsa,id_ed25519\".split(\",\")";
+        assert!(hits_in(list).groups.is_empty());
+        let stealer = b"[\"wallet.dat\",\"logins.json\",\"key4.db\"]";
+        assert_eq!(hits_in(stealer).groups.len(), 2);
+        let short = b"\"wallet.dat,logins.json,key4.db\"";
+        assert_eq!(hits_in(short).groups.len(), 2);
+        let pathy = b"a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,.ssh/id_ed25519";
+        assert_eq!(hits_in(pathy).groups.len(), 1);
     }
 
     #[test]

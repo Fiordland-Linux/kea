@@ -30,7 +30,7 @@ arch_based() {
 
 uninstall() {
 	say "removing kea"
-	$SUDO rm -f /usr/bin/kea /etc/makepkg.conf.d/kea.conf /usr/lib/kea/kea-confirm /usr/share/polkit-1/actions/org.fiordland.kea.policy
+	$SUDO rm -f /usr/bin/kea /etc/makepkg.conf.d/kea.conf /usr/lib/kea/kea-confirm /usr/share/polkit-1/actions/org.fiordland.kea.policy /usr/share/libalpm/hooks/00-kea.hook
 	$SUDO rmdir /usr/lib/kea 2>/dev/null || true
 	if [ -f /etc/makepkg.conf ] && grep -q '^# kea begin$' /etc/makepkg.conf; then
 		$SUDO sed -i '/^# kea begin$/,/^# kea end$/d' /etc/makepkg.conf
@@ -71,6 +71,7 @@ fi
 
 $SUDO install -Dm755 "$bin" /usr/bin/kea
 $SUDO install -Dm755 "$tmp/kea/kea-confirm" /usr/lib/kea/kea-confirm
+$SUDO install -Dm644 "$tmp/kea/kea.hook" /usr/share/libalpm/hooks/00-kea.hook
 if [ -d /usr/share/polkit-1 ]; then
 	$SUDO install -Dm644 "$tmp/kea/org.fiordland.kea.policy" /usr/share/polkit-1/actions/org.fiordland.kea.policy
 fi
@@ -86,5 +87,5 @@ else
 fi
 
 say "installed kea $VERSION, hooked into makepkg via $where"
-say "it now checks AUR packages when paru, yay or makepkg build them"
+say "it now checks AUR packages when paru, yay or makepkg build them, and when pacman or a graphical app like Shelly installs them"
 say "remove it any time with: curl -fsSL https://fiordlandlinux.org/kea/install.sh | sh -s -- --uninstall"
