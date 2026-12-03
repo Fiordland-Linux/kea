@@ -7,6 +7,7 @@ pub struct Meta {
     pub votes: Option<i64>,
     pub popularity: f64,
     pub url: Option<String>,
+    pub last_modified: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -130,6 +131,27 @@ pub fn assess(meta: Option<&Meta>, pkgbuild: &str, now: i64) -> Trust {
             t.new = m.first_submitted.is_none();
         }
     }
+    if let (Some(first), Some(last)) = (m.first_submitted, m.last_modified) {
+        let age = (now - first) / 86400;
+        let since = (now - last) / 86400;
+        if age >= 90 && (0..3).contains(&since) {
+            let swapped =
+                m.maintainer.is_some() && m.submitter.is_some() && m.maintainer != m.submitter;
+            t.notes.push(format!(
+                "is {age} days old but got a new version {} ago{}",
+                if since == 0 {
+                    "less than a day".to_string()
+                } else {
+                    format!("{since} days")
+                },
+                if swapped {
+                    ", and it's now kept by someone other than the person who first uploaded it"
+                } else {
+                    ", so look at what changed"
+                }
+            ));
+        }
+    }
     for u in [&m.maintainer, &m.submitter].into_iter().flatten() {
         if super::iocs::bad_user(u) {
             t.bad_user = true;
@@ -202,6 +224,31 @@ mod tests {
         let pb = "source=(\"git+https://github.com/someone/zenbrowser-patch.git\"\n \"https://ftp.mozilla.org/x.tar.bz2\")";
         let t = assess(Some(&m), pb, 1000 + 86400);
         assert!(t.shady_name && t.brand_new && t.source_mismatch);
+    }
+
+    #[test]
+    fn new_version_on_old_package_is_noted() {
+        let m = Meta {
+            name: "foo-bin".into(),
+            maintainer: Some("b".into()),
+            submitter: Some("a".into()),
+            first_submitted: Some(0),
+            votes: Some(50),
+            popularity: 1.0,
+            last_modified: Some(400 * 86400 - 3600),
+            ..Default::default()
+        };
+        let t = assess(Some(&m), "", 400 * 86400);
+        assert!(
+            t.notes.iter().any(|n| n.contains("someone other")),
+            "{:?}",
+            t.notes
+        );
+        let quiet = Meta {
+            last_modified: Some(300 * 86400),
+            ..m
+        };
+        assert!(assess(Some(&quiet), "", 400 * 86400).notes.is_empty());
     }
 
     #[test]

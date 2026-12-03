@@ -38,6 +38,19 @@ pub struct Finding {
     pub snippet: String,
 }
 
+pub const COVERAGE: &[&str] = &["partial", "unopened", "unreadable", "truncated", "oversize"];
+
+pub fn gap(rule: &'static str, file: &str, why: impl Into<String>) -> Finding {
+    Finding {
+        rule,
+        sev: Sev::Medium,
+        file: file.to_string(),
+        line: 0,
+        why: why.into(),
+        snippet: String::new(),
+    }
+}
+
 struct Rule {
     id: &'static str,
     re: Regex,

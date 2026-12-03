@@ -5,17 +5,31 @@ use anyhow::{bail, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-const MAX_PKGS: usize = 60;
+const MAX_PKGS: usize = 600;
 
 pub fn dep_name(d: &str) -> &str {
     d.split(['<', '>', '=', ':']).next().unwrap_or(d).trim()
+}
+
+pub fn valid_dep(d: &str) -> bool {
+    let name = dep_name(d);
+    let mut b = name.bytes();
+    let first = b
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"@._+".contains(&c));
+    first
+        && name.len() <= 255
+        && b.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"@._+-".contains(&c))
+        && d.len() <= 512
+        && d.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"@._+-<>=:~".contains(&c))
 }
 
 fn missing(deps: &[String]) -> Vec<String> {
     if deps.is_empty() {
         return vec![];
     }
-    let mut args = vec!["-T".to_string()];
+    let mut args = vec!["-T".to_string(), "--".to_string()];
     args.extend(deps.iter().cloned());
     match sys::output_any("pacman", &args) {
         Some((true, _)) => vec![],
@@ -33,11 +47,17 @@ fn in_repos(dep: &str) -> bool {
 }
 
 pub fn resolve(names: &[String]) -> (Vec<String>, HashMap<String, Pkg>) {
+    let (order, info, _) = resolve_checked(names);
+    (order, info)
+}
+
+pub fn resolve_checked(names: &[String]) -> (Vec<String>, HashMap<String, Pkg>, bool) {
+    let mut cut = false;
     let mut order: Vec<String> = Vec::new();
     let mut info: HashMap<String, Pkg> = HashMap::new();
     let mut level: Vec<String> = names.to_vec();
     while !level.is_empty() && order.len() < MAX_PKGS {
-        let fresh: Vec<String> = level
+        let fresh: Vec<String> = std::mem::take(&mut level)
             .into_iter()
             .filter(|n| aur::valid_name(n) && !order.contains(n))
             .collect();
@@ -48,6 +68,7 @@ pub fn resolve(names: &[String]) -> (Vec<String>, HashMap<String, Pkg>) {
         let mut deps: Vec<String> = Vec::new();
         for n in &fresh {
             if order.len() >= MAX_PKGS {
+                cut = true;
                 break;
             }
             order.push(n.clone());
@@ -59,7 +80,7 @@ pub fn resolve(names: &[String]) -> (Vec<String>, HashMap<String, Pkg>) {
                     .chain(p.check_depends.iter())
                     .flatten()
                 {
-                    if !deps.contains(d) {
+                    if valid_dep(d) && !deps.contains(d) {
                         deps.push(d.clone());
                     }
                 }
@@ -75,7 +96,13 @@ pub fn resolve(names: &[String]) -> (Vec<String>, HashMap<String, Pkg>) {
         }
         level = next;
     }
-    (order, info)
+    if level
+        .iter()
+        .any(|n| aur::valid_name(n) && !order.contains(n))
+    {
+        cut = true;
+    }
+    (order, info, cut)
 }
 
 fn meta_of(p: &Pkg) -> Meta {
@@ -87,6 +114,7 @@ fn meta_of(p: &Pkg) -> Meta {
         votes: p.num_votes,
         popularity: p.popularity,
         url: p.url.clone(),
+        last_modified: p.last_modified,
     }
 }
 
@@ -102,18 +130,26 @@ fn record_path(base: &str) -> Option<PathBuf> {
     fsx::cache_sub("ok").ok().map(|d| d.join(base))
 }
 
-fn cleared(base: &str, head: &str) -> bool {
+fn cleared(base: &str, head: &str, allow_clean: bool) -> bool {
     let Some(b) = record_path(base).and_then(|p| fsx::read_limited(&p, 256)) else {
         return false;
     };
     let b = String::from_utf8_lossy(b.trim_ascii()).into_owned();
-    b == format!("ok {head}") || b == format!("clean {VERSION} {head}")
+    b == format!("ok {head}") || (allow_clean && b == format!("clean {VERSION} {head}"))
 }
 
 fn remember(base: &str, line: &str) {
     if let Some(p) = record_path(base) {
         let _ = fsx::write_atomic(&p, line.as_bytes());
     }
+}
+
+fn skipped(why: &str) {
+    eprintln!(
+        "{} {}",
+        ui::bold("kea:"),
+        ui::dim(&format!("kea didn't check this: {why}"))
+    );
 }
 
 fn intro() {
@@ -183,7 +219,11 @@ fn decide(checked: Vec<Checked>, stopped: &str, full: bool) -> Result<()> {
     let pending: Vec<&Checked> = checked
         .iter()
         .filter(|c| c.report.verdict == Verdict::Warn)
-        .filter(|c| !c.head.as_deref().is_some_and(|h| cleared(&c.base, h)))
+        .filter(|c| {
+            !c.head
+                .as_deref()
+                .is_some_and(|h| cleared(&c.base, h, false))
+        })
         .collect();
     if pending.is_empty() {
         return Ok(());
@@ -212,7 +252,7 @@ pub fn guard(names: &[String]) -> Result<()> {
         return Ok(());
     }
     intro();
-    let (order, info) = resolve(names);
+    let (order, info, cut) = resolve_checked(names);
     let mut seen_bases: Vec<String> = Vec::new();
     let mut checked: Vec<Checked> = Vec::new();
     for n in &order {
@@ -229,6 +269,18 @@ pub fn guard(names: &[String]) -> Result<()> {
         seen_bases.push(base);
         let (report, base, head) = check_one(n, pkg)?;
         checked.push(Checked { report, base, head });
+    }
+    if cut {
+        if let Some(c) = checked.first_mut() {
+            crate::add_finding(
+                &mut c.report,
+                crate::rules::gap(
+                    "partial",
+                    "",
+                    format!("has more than {MAX_PKGS} dependencies, so kea only checked the first {MAX_PKGS}"),
+                ),
+            );
+        }
     }
     decide(checked, "nothing was installed", false)
 }
@@ -319,7 +371,11 @@ fn local_build(base: &str) -> Option<PathBuf> {
 }
 
 pub fn alpm_check(names: &[String]) -> Result<()> {
-    if names.is_empty() || !crate::config::enabled() || sys::euid() == 0 {
+    if names.is_empty() || !crate::config::enabled() {
+        return Ok(());
+    }
+    if sys::euid() == 0 {
+        skipped("it's running as root, and kea only checks as a normal user");
         return Ok(());
     }
     let info = aur::info_many(names).unwrap_or_default();
@@ -349,7 +405,8 @@ pub fn alpm_check(names: &[String]) -> Result<()> {
                 (d, h)
             }
         };
-        if head.as_deref().is_some_and(|h| cleared(&base, h)) {
+        let calm = !crate::sources::volatile(&dir, &carch());
+        if head.as_deref().is_some_and(|h| cleared(&base, h, calm)) {
             continue;
         }
         let meta = pkg.map(meta_of);
@@ -409,7 +466,15 @@ pub fn installing_uid() -> Option<u32> {
         .or_else(seat_uid)
 }
 
-const PASS_ENV: &[&str] = &["KEA_DEEP", "KEA_DEEP_SECS", "KEA_CARCH", "LANG", "NO_COLOR"];
+const PASS_ENV: &[&str] = &[
+    "KEA_DEEP",
+    "KEA_DEEP_SECS",
+    "KEA_DOWNLOAD_SECS",
+    "KEA_MAX_DOWNLOAD_MIB",
+    "KEA_CARCH",
+    "LANG",
+    "NO_COLOR",
+];
 
 pub fn alpm_hook(targets: &[String]) -> Result<()> {
     if !crate::config::enabled() {
@@ -419,6 +484,7 @@ pub fn alpm_hook(targets: &[String]) -> Result<()> {
         return alpm_check(targets);
     }
     let Some(sync) = sync_names() else {
+        skipped("pacman's package list couldn't be read");
         return Ok(());
     };
     let foreign: Vec<String> = targets
@@ -488,7 +554,11 @@ fn home_of(user: &str) -> Result<String> {
 }
 
 pub fn makepkg_hook(dir: &Path) -> Result<()> {
-    if !crate::config::enabled() || sys::euid() == 0 {
+    if !crate::config::enabled() {
+        return Ok(());
+    }
+    if sys::euid() == 0 {
+        skipped("makepkg is running as root, and kea only checks as a normal user");
         return Ok(());
     }
     let Some(origin) = sys::output(
@@ -501,13 +571,17 @@ pub fn makepkg_hook(dir: &Path) -> Result<()> {
             "remote.origin.url",
         ],
     ) else {
+        if !dir.join(".git").exists() {
+            skipped("this folder isn't a git clone, so kea can't tell if it came from the AUR");
+        }
         return Ok(());
     };
     let Some(base) = aur_base(&origin) else {
         return Ok(());
     };
     let head = clean_head(dir);
-    if head.as_deref().is_some_and(|h| cleared(&base, h)) {
+    let calm = !crate::sources::volatile(dir, &carch());
+    if head.as_deref().is_some_and(|h| cleared(&base, h, calm)) {
         return Ok(());
     }
     intro();
@@ -563,6 +637,32 @@ mod tests {
         assert_eq!(dep_name("foo=1:2.0-1"), "foo");
         assert_eq!(dep_name("bar"), "bar");
         assert_eq!(dep_name("baz<2"), "baz");
+    }
+
+    #[test]
+    fn dependency_names_are_checked() {
+        for d in [
+            "python>=3.11",
+            "lib32-foo+bar",
+            "foo=1:2.0-1",
+            "_x",
+            "a.b@c",
+        ] {
+            assert!(valid_dep(d), "{d}");
+        }
+        for d in [
+            "--version",
+            "-S",
+            "",
+            "Foo",
+            "a b",
+            "a;b",
+            "$(x)",
+            "x\n-y",
+            "a/b",
+        ] {
+            assert!(!valid_dep(d), "{d}");
+        }
     }
 
     #[test]

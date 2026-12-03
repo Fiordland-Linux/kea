@@ -4,10 +4,11 @@ use regex::Regex;
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 const MAX_DEPTH: usize = 4;
 const MAX_PAYLOAD: usize = 1 << 20;
-const MAX_PAYLOADS: usize = 64;
+const MAX_PAYLOADS: usize = 512;
 
 fn word(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-')
@@ -567,12 +568,25 @@ pub fn hidden(
     pkgname: &str,
     known: &[Finding],
     iocs_out: &mut Vec<&'static str>,
+    deadline: Instant,
 ) -> Vec<Finding> {
     if !matches!(kind, Kind::Pkgbuild | Kind::Install | Kind::Script) {
         return vec![];
     }
+    let late = || Instant::now() >= deadline;
+    let stop = |out: &mut Vec<Finding>| {
+        out.push(rules::gap(
+            "partial",
+            file,
+            "ran out of time while looking for hidden code, so only part of it was checked",
+        ));
+    };
     let mut have: Vec<(&'static str, usize)> = known.iter().map(|f| (f.rule, f.line)).collect();
     let mut out = Vec::new();
+    if late() {
+        stop(&mut out);
+        return out;
+    }
     let vars = literal_vars(text);
     let v = per_line(text, |l| expand_vars(l, &vars));
     if v != text {
@@ -586,6 +600,10 @@ pub fn hidden(
             }
         }
     }
+    if late() {
+        stop(&mut out);
+        return out;
+    }
     let t = per_line(&v, untrick);
     if t != v {
         for mut f in rules::scan_text(file, kind, &t, pkgname) {
@@ -598,7 +616,19 @@ pub fn hidden(
         }
     }
     let strict = matches!(kind, Kind::Pkgbuild | Kind::Install);
-    for (line, p) in payloads(text, rules::is_sums_line) {
+    if late() {
+        stop(&mut out);
+        return out;
+    }
+    let decoded = payloads(text, rules::is_sums_line);
+    if decoded.len() >= MAX_PAYLOADS {
+        stop(&mut out);
+    }
+    for (line, p) in decoded {
+        if late() {
+            stop(&mut out);
+            break;
+        }
         for why in iocs::bad_text(&p) {
             if !iocs_out.contains(&why) {
                 iocs_out.push(why);

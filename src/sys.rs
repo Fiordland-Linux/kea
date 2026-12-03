@@ -1,33 +1,14 @@
 use anyhow::{bail, Context, Result};
-use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-pub fn clean_path(path: Option<&OsStr>) -> OsString {
-    let dirs: Vec<PathBuf> = path
-        .map(|p| {
-            std::env::split_paths(p)
-                .filter(|d| d.is_absolute())
-                .collect()
-        })
-        .unwrap_or_default();
-    let dirs = if dirs.is_empty() {
-        vec![PathBuf::from("/usr/local/bin"), PathBuf::from("/usr/bin")]
-    } else {
-        dirs
-    };
-    std::env::join_paths(dirs).unwrap_or_else(|_| OsString::from("/usr/local/bin:/usr/bin"))
-}
-
-fn safe_path() -> &'static OsString {
-    static P: OnceLock<OsString> = OnceLock::new();
-    P.get_or_init(|| clean_path(std::env::var_os("PATH").as_deref()))
-}
+const SAFE_PATH: &str = "/usr/local/bin:/usr/bin";
 
 pub fn command(cmd: &str) -> Command {
     let mut c = Command::new(cmd);
-    c.env("PATH", safe_path());
+    c.env("PATH", SAFE_PATH);
     c
 }
 
@@ -114,7 +95,7 @@ pub fn euid() -> u32 {
 }
 
 pub fn has(bin: &str) -> bool {
-    std::env::split_paths(safe_path()).any(|d| d.join(bin).is_file())
+    std::env::split_paths(SAFE_PATH).any(|d| d.join(bin).is_file())
 }
 
 #[cfg(test)]
@@ -122,18 +103,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clean_path_drops_relative_entries() {
-        let p = clean_path(Some(OsStr::new(".:bin::/usr/bin:/opt/x/bin")));
-        assert_eq!(p, OsString::from("/usr/bin:/opt/x/bin"));
-    }
-
-    #[test]
-    fn clean_path_falls_back_when_empty() {
-        assert_eq!(
-            clean_path(Some(OsStr::new("./x:"))),
-            OsString::from("/usr/local/bin:/usr/bin")
-        );
-        assert_eq!(clean_path(None), OsString::from("/usr/local/bin:/usr/bin"));
+    fn children_get_a_fixed_path() {
+        let c = command("git");
+        let path = c
+            .get_envs()
+            .find(|(k, _)| *k == "PATH")
+            .and_then(|(_, v)| v);
+        assert_eq!(path, Some(OsStr::new("/usr/local/bin:/usr/bin")));
     }
 
     #[test]

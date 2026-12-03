@@ -48,6 +48,10 @@ pub struct Pkg {
     pub num_votes: Option<i64>,
     #[serde(default, rename = "URL")]
     pub url: Option<String>,
+    #[serde(default)]
+    pub last_modified: Option<i64>,
+    #[serde(default)]
+    pub out_of_date: Option<i64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -215,5 +219,9 @@ mod tests {
         assert!(parse_resp(br#"{"error":"bad","results":[]}"#).is_none());
         let r = parse_resp(br#"{"results":[{"Name":"a","Version":"1","NumVotes":3}]}"#).unwrap();
         assert_eq!(r.results[0].num_votes, Some(3));
+        let r =
+            parse_resp(br#"{"results":[{"Name":"a","LastModified":5,"OutOfDate":7}]}"#).unwrap();
+        assert_eq!(r.results[0].last_modified, Some(5));
+        assert_eq!(r.results[0].out_of_date, Some(7));
     }
 }

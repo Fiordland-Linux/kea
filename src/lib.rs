@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod aur;
 pub mod config;
 pub mod deep;
@@ -14,13 +16,17 @@ pub mod trust;
 pub mod ui;
 
 use rules::{Finding, Kind, Sev};
+use std::collections::HashSet;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use trust::{Meta, Trust};
 
-const MAX_FILES: usize = 400;
-const MAX_FILE: u64 = 1 << 20;
-const MAX_DEPTH: usize = 4;
+const MAX_FILES: usize = 5000;
+const MAX_FILE: u64 = 32 << 20;
+const MAX_BINARY: u64 = 1 << 20;
+const MAX_DEPTH: usize = 8;
+const SCAN_SECS: u64 = 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Verdict {
@@ -39,15 +45,23 @@ pub struct Report {
     pub verdict: Verdict,
 }
 
-fn read_head(path: &Path) -> Option<Vec<u8>> {
+fn read_up_to(path: &Path, cap: u64) -> Option<(Vec<u8>, bool)> {
     let mut f = std::fs::File::open(path).ok()?;
     let mut buf = Vec::new();
-    f.by_ref().take(MAX_FILE).read_to_end(&mut buf).ok()?;
-    Some(buf)
+    f.by_ref().take(cap + 1).read_to_end(&mut buf).ok()?;
+    let cut = buf.len() as u64 > cap;
+    buf.truncate(cap as usize);
+    Some((buf, cut))
 }
 
-fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, std::path::PathBuf)>) {
-    if depth > MAX_DEPTH || out.len() >= MAX_FILES {
+struct Walk {
+    files: Vec<(String, PathBuf)>,
+    cut: Option<&'static str>,
+}
+
+fn walk(root: &Path, dir: &Path, depth: usize, skip: &[&str], w: &mut Walk) {
+    if depth > MAX_DEPTH {
+        w.cut = Some("folders nested too deep");
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -55,6 +69,7 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, std::path:
     };
     let mut entries: Vec<_> = rd.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
+    let mut dirs = Vec::new();
     for e in entries {
         let name = e.file_name();
         if name == ".git" {
@@ -65,24 +80,115 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, std::path:
             continue;
         };
         if meta.is_dir() {
-            walk(root, &path, depth + 1, out);
+            if depth == 0 && skip.iter().any(|s| name == *s) {
+                continue;
+            }
+            dirs.push(path);
         } else if meta.is_file() {
+            if w.files.len() >= MAX_FILES {
+                w.cut = Some("too many files");
+                return;
+            }
             let rel = path
                 .strip_prefix(root)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            out.push((rel, path));
+            w.files.push((rel, path));
         }
-        if out.len() >= MAX_FILES {
+    }
+    for d in dirs {
+        walk(root, &d, depth + 1, skip, w);
+        if w.cut == Some("too many files") {
             return;
         }
     }
+}
+
+fn untracked_build_dirs(dir: &Path) -> Vec<&'static str> {
+    if !dir.join(".git").exists() {
+        return vec![];
+    }
+    ["src", "pkg"]
+        .into_iter()
+        .filter(|d| {
+            sys::output("git", ["-C", &dir.to_string_lossy(), "ls-files", "--", d])
+                .is_some_and(|o| o.trim().is_empty())
+        })
+        .collect()
 }
 
 pub struct Scan {
     pub findings: Vec<Finding>,
     pub iocs: Vec<&'static str>,
     pub pkgbuild: String,
+    pub partial: bool,
+}
+
+fn word_tokens(text: &str) -> HashSet<String> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '@' | '-')))
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+const DOC_EXT: &[&str] = &[
+    "md", "txt", "rst", "json", "xml", "html", "svg", "png", "jpg", "jpeg", "gif", "ico", "pdf",
+];
+const DOC_NAMES: &[&str] = &[
+    "readme",
+    "license",
+    "copying",
+    "notice",
+    "authors",
+    "changelog",
+    "contributing",
+    "todo",
+    "install",
+    "news",
+];
+
+pub(crate) fn shell_shaped(text: &str) -> bool {
+    text.lines()
+        .take(200)
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .any(|l| {
+            (l.contains('|')
+                || l.contains("$(")
+                || l.contains("&&")
+                || l.contains(';')
+                || l.contains('`'))
+                && l.split(|c: char| !c.is_alphanumeric()).any(|w| {
+                    matches!(
+                        w,
+                        "curl"
+                            | "wget"
+                            | "bash"
+                            | "sh"
+                            | "eval"
+                            | "base64"
+                            | "chmod"
+                            | "python"
+                            | "python3"
+                            | "perl"
+                            | "nc"
+                    )
+                })
+        })
+}
+
+fn promote(rel: &str, text: &str, referenced: &HashSet<String>) -> bool {
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    if base.ends_with(".patch") || base.ends_with(".diff") {
+        return false;
+    }
+    let ext = base.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    if ext.as_deref().is_some_and(|e| DOC_EXT.contains(&e)) {
+        return false;
+    }
+    if referenced.contains(base) {
+        return true;
+    }
+    ext.is_none() && !DOC_NAMES.contains(&base.to_ascii_lowercase().as_str()) && shell_shaped(text)
 }
 
 pub fn scan_dir(dir: &Path, name: &str) -> Scan {
@@ -90,13 +196,41 @@ pub fn scan_dir(dir: &Path, name: &str) -> Scan {
 }
 
 pub fn scan_dir_with(dir: &Path, name: &str, unhide: bool) -> Scan {
-    let mut files = Vec::new();
-    walk(dir, dir, 0, &mut files);
+    let deadline = Instant::now() + Duration::from_secs(SCAN_SECS);
+    scan_dir_until(dir, name, unhide, deadline)
+}
+
+pub fn scan_dir_until(dir: &Path, name: &str, unhide: bool, deadline: Instant) -> Scan {
+    let mut w = Walk {
+        files: Vec::new(),
+        cut: None,
+    };
+    walk(dir, dir, 0, &untracked_build_dirs(dir), &mut w);
     let mut findings = Vec::new();
     let mut iocs = Vec::new();
     let mut pkgbuild = String::new();
-    for (rel, path) in files {
-        let Some(bytes) = read_head(&path) else {
+    let mut partial = false;
+    let referenced = read_up_to(&dir.join("PKGBUILD"), MAX_FILE)
+        .map(|(b, _)| word_tokens(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default();
+    if let Some(why) = w.cut {
+        findings.push(rules::gap(
+            "truncated",
+            "",
+            format!("has {why} for kea to read all of them, so only some were checked"),
+        ));
+    }
+    for (rel, path) in w.files {
+        if Instant::now() >= deadline {
+            partial = true;
+            break;
+        }
+        let Some((mut bytes, mut cut)) = read_up_to(&path, MAX_BINARY) else {
+            findings.push(rules::gap(
+                "unreadable",
+                &rel,
+                "couldn't be read, so kea didn't check it",
+            ));
             continue;
         };
         if rules::is_elf(&bytes) {
@@ -112,31 +246,55 @@ pub fn scan_dir_with(dir: &Path, name: &str, unhide: bool) -> Scan {
             });
             continue;
         }
+        let mut kind = rules::kind_of(&rel, &bytes[..bytes.len().min(4096)]);
+        if kind.is_some() && cut {
+            if let Some(full) = read_up_to(&path, MAX_FILE) {
+                (bytes, cut) = full;
+            }
+        }
         let text = String::from_utf8_lossy(&bytes);
         for why in iocs::bad_text(&text) {
             if !iocs.contains(&why) {
                 iocs.push(why);
             }
         }
-        let Some(kind) = rules::kind_of(&rel, &bytes[..bytes.len().min(4096)]) else {
+        if kind == Some(Kind::Other) && promote(&rel, &text, &referenced) {
+            kind = Some(Kind::Script);
+        }
+        let Some(kind) = kind else {
             continue;
         };
+        if cut && kind != Kind::Other {
+            findings.push(rules::gap(
+                "truncated",
+                &rel,
+                "is bigger than kea reads (32 MiB), so only the start was checked",
+            ));
+        }
         if kind == Kind::Pkgbuild && rel == "PKGBUILD" {
             pkgbuild = text.to_string();
         }
         let found = rules::scan_text(&rel, kind, &text, name);
         let more = if unhide {
-            deob::hidden(&rel, kind, &text, name, &found, &mut iocs)
+            deob::hidden(&rel, kind, &text, name, &found, &mut iocs, deadline)
         } else {
             vec![]
         };
         findings.extend(found);
         findings.extend(more);
     }
+    if partial {
+        findings.push(rules::gap(
+            "partial",
+            "",
+            "took too long to read, so only part of the build files were checked",
+        ));
+    }
     Scan {
         findings,
         iocs,
         pkgbuild,
+        partial,
     }
 }
 
@@ -165,9 +323,11 @@ pub fn judge(findings: &[Finding], t: &Trust, iocs: &[&str], bad_name: bool) -> 
         return Verdict::Block;
     }
     let worst = findings.iter().map(|f| f.sev).max();
+    let gap = findings.iter().any(|f| rules::COVERAGE.contains(&f.rule));
     let s = score(findings);
     let shaky = t.new || t.unknown;
     let warn = bad_name
+        || gap
         || worst >= Some(Sev::High)
         || s >= if shaky { 24 } else { 48 }
         || (shaky && worst >= Some(Sev::Medium))
@@ -197,14 +357,15 @@ pub fn assess(dir: &Path, name: &str, meta: Option<&Meta>, now: i64) -> Report {
 
 pub fn render(r: &Report, all: bool) -> String {
     let mut out = String::new();
+    let name = ui::clean(&r.name);
     let head = match r.verdict {
-        Verdict::Block => ui::red(&format!("{} is known malware", r.name)),
-        Verdict::Warn => ui::yellow(&format!("{} might be malicious", r.name)),
-        Verdict::Clean => ui::green(&format!("{} looks clean", r.name)),
+        Verdict::Block => ui::red(&format!("{name} is known malware")),
+        Verdict::Warn => ui::yellow(&format!("{name} might be malicious")),
+        Verdict::Clean => ui::green(&format!("{name} looks clean")),
     };
     out.push_str(&format!("{} {}\n", ui::bold("kea:"), ui::bold(&head)));
     for why in &r.iocs {
-        out.push_str(&format!("   {} {why}\n", ui::red("●")));
+        out.push_str(&format!("   {} {}\n", ui::red("●"), ui::clean(why)));
     }
     if r.bad_name {
         out.push_str(&format!(
@@ -217,6 +378,9 @@ pub fn render(r: &Report, all: bool) -> String {
         .iter()
         .filter(|f| all || f.sev >= Sev::Medium)
         .collect();
+    if shown.is_empty() && r.verdict != Verdict::Clean {
+        shown.extend(r.findings.iter().max_by_key(|f| f.sev));
+    }
     shown.sort_by(|a, b| {
         b.sev
             .cmp(&a.sev)
@@ -235,11 +399,12 @@ pub fn render(r: &Report, all: bool) -> String {
         } else {
             f.file.clone()
         };
-        out.push_str(&format!(
-            "   {dot} {} {}\n",
-            ui::clean(&f.why),
-            ui::dim(&format!("({})", ui::clean(&at)))
-        ));
+        let at = if at.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", ui::dim(&format!("({})", ui::clean(&at))))
+        };
+        out.push_str(&format!("   {dot} {}{at}\n", ui::clean(&f.why)));
         if !f.snippet.is_empty() {
             out.push_str(&format!("       {}\n", ui::dim(&ui::clean(&f.snippet))));
         }
@@ -251,9 +416,14 @@ pub fn render(r: &Report, all: bool) -> String {
         ));
     }
     for n in &r.trust.notes {
-        out.push_str(&format!("   {} it {n}\n", ui::dim("○")));
+        out.push_str(&format!("   {} it {}\n", ui::dim("○"), ui::clean(n)));
     }
     out
+}
+
+pub fn add_finding(r: &mut Report, f: Finding) {
+    r.findings.push(f);
+    r.verdict = judge(&r.findings, &r.trust, &r.iocs, r.bad_name);
 }
 
 pub fn now() -> i64 {
@@ -360,6 +530,7 @@ mod tests {
                 votes: v["votes"].as_i64(),
                 popularity: v["popularity"].as_f64().unwrap_or(0.0),
                 url: v["url"].as_str().map(str::to_string),
+                last_modified: v["last_modified"].as_i64(),
             });
             let name = m.as_ref().map_or(base.clone(), |m| m.name.clone());
             let r = assess(&d, &name, m.as_ref(), now);
